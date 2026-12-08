@@ -4,13 +4,14 @@ import { useParams, useSearchParams } from "next/navigation";
 import { Suspense, useRef, useState, type FormEvent } from "react";
 import { Card, EmptyState, Field, PageHeader, ProtectedPage, buttonClassName, inputClassName, secondaryButtonClassName } from "@/components/app-shell";
 import { LaundryBack, LaundryLoadError, LaundryLoading, LaundryTag, useLaundryData } from "@/components/laundry";
-import { batchTotals, laundryToday, returnEntries, returnedQuantity, type LaundryItem, type LaundryReturns } from "@/lib/laundry";
+import { LaundryBatchForm, type LaundryBatchInput } from "@/components/laundry-batch-form";
+import { batchTotals, laundryToday, loadLaundryBatches, loadLaundryOwners, returnEntries, returnedQuantity, type LaundryBatch, type LaundryItem, type LaundryOwner, type LaundryReturns } from "@/lib/laundry";
 import { getSupabaseClient } from "@/lib/supabase/client";
 import { classNames, formatDate } from "@/lib/utils";
 
 const countButtonClass = "min-h-11 min-w-11 rounded-xl px-2 text-sm font-black tabular-nums transition hover:bg-accent focus-visible:ring-4 focus-visible:ring-accent disabled:opacity-55";
 
-function BatchContent({ householdId, batchId }: { householdId: string; batchId: string }) {
+function BatchContent({ householdId, batchId, userId }: { householdId: string; batchId: string; userId: string }) {
   const params = useSearchParams();
   const fromHistory = params.get("from") === "history";
   const historyParams = new URLSearchParams(params.toString());
@@ -19,6 +20,8 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
   const historyHref = historyQuery ? `/laundry/history?${historyQuery}` : "/laundry/history";
   const { batches, setBatches, error, reload } = useLaundryData(householdId, batchId);
   const batch = batches?.[0];
+  const [edit, setEdit] = useState<{ batch: LaundryBatch; owners: LaundryOwner[] } | null>(null);
+  const [status, setStatus] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -32,6 +35,7 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
     pending.current = true;
     setSaving(true);
     setSaveError("");
+    setStatus("");
     try {
       await operation();
     } catch (reason) {
@@ -65,7 +69,7 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
     });
   }
 
-  async function closeBatch(missing: number, note: string | null = null) {
+  async function closeBatch(note: string | null = null) {
     if (!batch) return;
     await mutate(async () => {
       const { error } = await supabase.rpc("close_laundry_batch", {
@@ -78,12 +82,45 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
         reload();
         throw new Error(error.message);
       }
-      setBatches((values) => values?.map((entry) => ({
-        ...entry, closed_at: new Date().toISOString(), discrepancy_note: missing ? note : null,
-      })) ?? null);
+      setBatches(await loadLaundryBatches(supabase, householdId, batchId));
       setConfirming(false);
       setEditing(null);
     });
+  }
+
+  async function reopenBatch() {
+    if (!batch?.closed_at) return;
+    await mutate(async () => {
+      const { error } = await supabase.rpc("reopen_laundry_batch", {
+        p_batch_id: batchId,
+        p_closed_at: batch.closed_at,
+      });
+      if (error) {
+        reload();
+        throw new Error(error.message);
+      }
+      setBatches(await loadLaundryBatches(supabase, householdId, batchId));
+      setStatus("Batch reopened.");
+    });
+  }
+
+  async function editBatch({ sentOn, items }: LaundryBatchInput) {
+    if (!edit) return;
+    const original = edit.batch;
+    const expected = Object.fromEntries(original.items.map(({ id, name, owner_key, quantity, returns }) =>
+      [id, { name, owner_key, quantity, returns }]
+    ));
+    const { error } = await supabase.rpc("edit_laundry_batch", {
+      p_batch_id: batchId,
+      p_expected_sent_on: original.sent_on,
+      p_expected_items: expected,
+      p_sent_on: sentOn,
+      p_items: items,
+    });
+    if (error) throw new Error(error.message);
+    setBatches(await loadLaundryBatches(supabase, householdId, batchId));
+    setEdit(null);
+    setStatus("Batch updated.");
   }
 
   function submitCount(event: FormEvent<HTMLFormElement>, item: LaundryItem) {
@@ -92,14 +129,14 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
     void saveCount(item, Number(fields.get("count")), String(fields.get("returned_on")));
   }
 
-  function submitDiscrepancy(event: FormEvent<HTMLFormElement>, missing: number) {
+  function submitDiscrepancy(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const note = String(new FormData(event.currentTarget).get("note") ?? "").trim();
     if (!note) {
       setSaveError("Add a note about the missing items.");
       return;
     }
-    void closeBatch(missing, note);
+    void closeBatch(note);
   }
 
   const totals = batch ? batchTotals(batch) : null;
@@ -107,11 +144,35 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
   return (
     <div className="max-w-xl">
       <LaundryBack href={fromHistory ? historyHref : "/laundry"}>{fromHistory ? "Item history" : "Laundry"}</LaundryBack>
-      <PageHeader title={batch?.closed_at ? "Batch details" : "Check return"} />
+      <PageHeader title={edit ? "Edit batch" : batch?.closed_at ? "Batch details" : "Check return"} action={batch && !edit ? (
+        <button type="button" disabled={saving || editing !== null || confirming}
+          className={`${secondaryButtonClassName} disabled:opacity-55`}
+          onClick={() => {
+            if (batch.closed_at) void reopenBatch();
+            else void mutate(async () => {
+              const [latest, owners] = await Promise.all([
+                loadLaundryBatches(supabase, householdId, batchId),
+                loadLaundryOwners(supabase, householdId, userId),
+              ]);
+              setBatches(latest);
+              const current = latest[0];
+              if (!current || current.closed_at) throw new Error("This batch is no longer open.");
+              setEdit({ batch: current, owners });
+            });
+          }}>{batch.closed_at ? "Reopen batch" : "Edit batch"}</button>
+      ) : undefined} />
       {error ? <LaundryLoadError error={error} reload={reload} /> : !batches ? <LaundryLoading /> : !batch || !totals ? (
         <EmptyState title="Batch not found" body="This batch is unavailable in your household." />
+      ) : edit ? (
+        <LaundryBatchForm batch={edit.batch} owners={edit.owners}
+          suggestions={[...new Set(edit.batch.items.map((item) => item.name))]}
+          onSave={editBatch} onCancel={() => {
+            setEdit(null);
+            reload();
+          }} />
       ) : (
         <div className="space-y-4">
+          {status ? <p role="status" className="rounded-xl bg-success-soft p-3 text-sm font-bold">{status}</p> : null}
           <Card className="space-y-3">
             <p className="text-sm text-muted">Sent {formatDate(batch.sent_on)}</p>
             <div className="flex flex-wrap items-center justify-between gap-2" aria-live="polite">
@@ -183,6 +244,12 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
           </section>
 
           {saveError ? <p role="alert" className="rounded-xl bg-danger-soft p-3 text-sm font-bold text-danger">{saveError}</p> : null}
+          {!batch.closed_at && batch.discrepancy_note && !confirming ? (
+            <Card className="space-y-1">
+              <h2 className="font-black">Previous discrepancy note</h2>
+              <p className="whitespace-pre-wrap break-words text-sm text-muted">{batch.discrepancy_note}</p>
+            </Card>
+          ) : null}
           {batch.closed_at ? (
             <Card className="space-y-1">
               <h2 className="font-black">{batch.discrepancy_note ? "Discrepancy note" : "Batch complete"}</h2>
@@ -190,11 +257,11 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
             </Card>
           ) : confirming ? (
             <Card>
-              <form onSubmit={(event) => submitDiscrepancy(event, totals.missing)}>
+              <form onSubmit={submitDiscrepancy}>
                 <fieldset disabled={saving} className="min-w-0 space-y-3">
                   <h2 className="font-black">Close with {totals.missing} missing</h2>
                   <Field label="Discrepancy note">
-                    <textarea name="note" rows={3} required maxLength={1000} className={inputClassName} />
+                    <textarea name="note" defaultValue={batch.discrepancy_note ?? ""} rows={3} required maxLength={1000} className={inputClassName} />
                   </Field>
                   <div className="flex flex-wrap gap-2">
                     <button className={buttonClassName}>{saving ? "Closing…" : "Close batch"}</button>
@@ -208,7 +275,7 @@ function BatchContent({ householdId, batchId }: { householdId: string; batchId: 
               className={classNames(totals.missing ? secondaryButtonClassName : buttonClassName, "w-full disabled:opacity-55")}
               onClick={() => {
                 if (totals.missing) setConfirming(true);
-                else void closeBatch(0);
+                else void closeBatch();
               }}>{totals.missing ? "Close with missing items" : "Complete batch"}</button>
           )}
         </div>
@@ -221,7 +288,7 @@ export default function LaundryBatchPage() {
   const { id } = useParams<{ id: string }>();
   return <ProtectedPage>{({ context }) => (
     <Suspense fallback={<LaundryLoading />}>
-      <BatchContent key={`${context.householdId}:${id}`} householdId={context.householdId} batchId={id} />
+      <BatchContent key={`${context.householdId}:${id}`} householdId={context.householdId} batchId={id} userId={context.user.id} />
     </Suspense>
   )}</ProtectedPage>;
 }

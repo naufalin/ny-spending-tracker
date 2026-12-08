@@ -1,8 +1,10 @@
 "use client";
 
-import { useParams, useSearchParams } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useRef, useState, type FormEvent } from "react";
 import { Card, EmptyState, Field, PageHeader, ProtectedPage, buttonClassName, inputClassName, secondaryButtonClassName } from "@/components/app-shell";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { useToast } from "@/components/toast";
 import { LaundryBack, LaundryLoadError, LaundryLoading, LaundryTag, useLaundryData } from "@/components/laundry";
 import { LaundryBatchForm, type LaundryBatchInput } from "@/components/laundry-batch-form";
 import { batchTotals, laundryToday, loadLaundryBatches, loadLaundryOwners, returnEntries, returnedQuantity, type LaundryBatch, type LaundryItem, type LaundryOwner, type LaundryReturns } from "@/lib/laundry";
@@ -11,19 +13,30 @@ import { classNames, formatDate } from "@/lib/utils";
 
 const countButtonClass = "min-h-11 min-w-11 rounded-xl px-2 text-sm font-black tabular-nums transition hover:bg-accent focus-visible:ring-4 focus-visible:ring-accent disabled:opacity-55";
 
+function itemSnapshot(items: LaundryItem[]) {
+  return Object.fromEntries(items.map(({ id, name, owner_key, quantity, returns }) =>
+    [id, { name, owner_key, quantity, returns }]
+  ));
+}
+
 function BatchContent({ householdId, batchId, userId }: { householdId: string; batchId: string; userId: string }) {
+  const router = useRouter();
+  const { addToast } = useToast();
   const params = useSearchParams();
   const fromHistory = params.get("from") === "history";
   const historyParams = new URLSearchParams(params.toString());
   historyParams.delete("from");
   const historyQuery = historyParams.toString();
   const historyHref = historyQuery ? `/laundry/history?${historyQuery}` : "/laundry/history";
+  const backHref = fromHistory ? historyHref : "/laundry";
   const { batches, setBatches, error, reload } = useLaundryData(householdId, batchId);
   const batch = batches?.[0];
   const [edit, setEdit] = useState<{ batch: LaundryBatch; owners: LaundryOwner[] } | null>(null);
   const [status, setStatus] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<LaundryBatch | null>(null);
+  const [deleted, setDeleted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const pending = useRef(false);
@@ -107,13 +120,10 @@ function BatchContent({ householdId, batchId, userId }: { householdId: string; b
   async function editBatch({ sentOn, items }: LaundryBatchInput) {
     if (!edit) return;
     const original = edit.batch;
-    const expected = Object.fromEntries(original.items.map(({ id, name, owner_key, quantity, returns }) =>
-      [id, { name, owner_key, quantity, returns }]
-    ));
     const { error } = await supabase.rpc("edit_laundry_batch", {
       p_batch_id: batchId,
       p_expected_sent_on: original.sent_on,
-      p_expected_items: expected,
+      p_expected_items: itemSnapshot(original.items),
       p_sent_on: sentOn,
       p_items: items,
     });
@@ -121,6 +131,26 @@ function BatchContent({ householdId, batchId, userId }: { householdId: string; b
     setBatches(await loadLaundryBatches(supabase, householdId, batchId));
     setEdit(null);
     setStatus("Batch updated.");
+  }
+
+  async function deleteBatch() {
+    if (!deleteTarget || deleted) return;
+    await mutate(async () => {
+      const { error } = await supabase.rpc("delete_laundry_batch", {
+        p_batch_id: deleteTarget.id,
+        p_expected_sent_on: deleteTarget.sent_on,
+        p_expected_closed_at: deleteTarget.closed_at,
+        p_expected_items: itemSnapshot(deleteTarget.items),
+      });
+      if (error) {
+        setDeleteTarget(null);
+        reload();
+        throw new Error(error.message);
+      }
+      setDeleted(true);
+      addToast({ title: "Batch deleted.", tone: "success" });
+      router.replace(backHref);
+    });
   }
 
   function submitCount(event: FormEvent<HTMLFormElement>, item: LaundryItem) {
@@ -143,7 +173,7 @@ function BatchContent({ householdId, batchId, userId }: { householdId: string; b
 
   return (
     <div className="max-w-xl">
-      <LaundryBack href={fromHistory ? historyHref : "/laundry"}>{fromHistory ? "Item history" : "Laundry"}</LaundryBack>
+      <LaundryBack href={backHref}>{fromHistory ? "Item history" : "Laundry"}</LaundryBack>
       <PageHeader title={edit ? "Edit batch" : batch?.closed_at ? "Batch details" : "Check return"} action={batch && !edit ? (
         <button type="button" disabled={saving || editing !== null || confirming}
           className={`${secondaryButtonClassName} disabled:opacity-55`}
@@ -278,6 +308,18 @@ function BatchContent({ householdId, batchId, userId }: { householdId: string; b
                 else void closeBatch();
               }}>{totals.missing ? "Close with missing items" : "Complete batch"}</button>
           )}
+          <div className="border-t border-border pt-3">
+            <button type="button" disabled={saving || confirming || editing !== null}
+              onClick={() => setDeleteTarget(batch)}
+              className="min-h-11 rounded-xl px-3 text-sm font-black text-danger hover:bg-danger-soft focus-visible:ring-4 focus-visible:ring-danger-soft disabled:opacity-55">
+              Delete batch
+            </button>
+          </div>
+          <ConfirmDialog open={deleteTarget !== null}
+            title="Delete laundry batch?"
+            body={deleteTarget ? `This permanently deletes the batch sent on ${formatDate(deleteTarget.sent_on)}, including its items and recorded returns. It will disappear from item history.` : ""}
+            confirmLabel="Delete batch" cancelLabel="Keep batch" busy={saving || deleted}
+            onClose={() => setDeleteTarget(null)} onConfirm={() => void deleteBatch()} />
         </div>
       )}
     </div>

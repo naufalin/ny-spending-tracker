@@ -50,7 +50,7 @@ Open http://localhost:3000.
 
 Run `supabase/schema.sql` in the Supabase SQL editor. It creates the initial tables, enables Row Level Security, and adds policies so users only access households where they are listed in `household_members`.
 
-Then apply the [Laundry setup migration](supabase/migrations/004_laundry.sql) and the [batch editing migration](supabase/migrations/005_edit_laundry_batches.sql), in that order. For an existing database, apply whichever of these migrations are still pending.
+Then apply the [Laundry setup migration](supabase/migrations/004_laundry.sql), [batch editing migration](supabase/migrations/005_edit_laundry_batches.sql), and [batch deletion migration](supabase/migrations/006_delete_laundry_batches.sql), in that order. For an existing database, apply whichever of these migrations are still pending.
 
 Household setup is manual:
 

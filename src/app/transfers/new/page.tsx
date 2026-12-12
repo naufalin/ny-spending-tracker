@@ -4,9 +4,9 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { EmptyState, PageHeader, ProtectedPage } from "@/components/app-shell";
 import { TransferForm } from "@/components/transfer-form";
-import { calculateChannelBalances } from "@/lib/transfers";
+import { calculateChannelBalances, saveTransfer } from "@/lib/transfers";
 import { getSupabaseClient } from "@/lib/supabase/client";
-import { saveTransfer } from "@/lib/transfers";
+import { loadBalanceTransactions, loadWalletTransfers, tryWalletBalances } from "@/lib/wallet-balances";
 import type { Category, Channel } from "@/types/database";
 
 function NewTransferContent({
@@ -29,7 +29,7 @@ function NewTransferContent({
 
     async function loadOptions() {
       try {
-        const [categoryResult, channelResult, transactionResult, transferResult] = await Promise.all([
+        const [categoryResult, channelResult, walletBalances] = await Promise.all([
           supabase
             .from("categories")
             .select("*")
@@ -40,38 +40,33 @@ function NewTransferContent({
             .select("*")
             .eq("household_id", householdId)
             .order("name"),
-          supabase
-            .from("transactions")
-            .select("channel_id, type, amount")
-            .eq("household_id", householdId),
-          supabase
-            .from("transfers")
-            .select("from_channel_id, to_channel_id, amount")
-            .eq("household_id", householdId),
+          tryWalletBalances(supabase, householdId),
         ]);
 
-        const queryError =
-          categoryResult.error ||
-          channelResult.error ||
-          transactionResult.error ||
-          transferResult.error;
-
+        const queryError = categoryResult.error || channelResult.error;
         if (queryError) {
           throw new Error(queryError.message);
         }
 
-        if (isMounted) {
-          const nextCategories = (categoryResult.data || []) as Category[];
-          const nextChannels = (channelResult.data || []) as Channel[];
-          setCategories(nextCategories);
-          setChannels(nextChannels);
-          setChannelBalances(
-            calculateChannelBalances(
-              nextChannels,
-              transactionResult.data || [],
-              transferResult.data || []
-            )
+        const nextChannels = (channelResult.data || []) as Channel[];
+        let nextBalances: Record<string, number>;
+
+        if (walletBalances) {
+          nextBalances = Object.fromEntries(
+            walletBalances.map(({ channel_id, balance }) => [channel_id, balance])
           );
+        } else {
+          const [transactions, transfers] = await Promise.all([
+            loadBalanceTransactions(supabase, householdId),
+            loadWalletTransfers(supabase, householdId),
+          ]);
+          nextBalances = calculateChannelBalances(nextChannels, transactions, transfers);
+        }
+
+        if (isMounted) {
+          setCategories((categoryResult.data || []) as Category[]);
+          setChannels(nextChannels);
+          setChannelBalances(nextBalances);
           setLoading(false);
         }
       } catch (error) {

@@ -16,24 +16,15 @@ import { Money } from "@/components/money";
 import { Skeleton } from "@/components/skeleton";
 import { useToast } from "@/components/toast";
 import { calculateChannelBalances } from "@/lib/transfers";
+import { loadBalanceTransactions, loadWalletTransfers, tryWalletBalances, type WalletBalanceRow } from "@/lib/wallet-balances";
 import { formatDate, formatIdr } from "@/lib/utils";
 import { getSupabaseClient } from "@/lib/supabase/client";
-import type { Channel, Transaction, Transfer } from "@/types/database";
+import type { Channel, Transfer } from "@/types/database";
 
 type WalletActivity = {
   amount: number;
   date: string;
   label: string;
-};
-
-const BALANCE_PAGE_SIZE = 1_000;
-
-type WalletBalanceRow = {
-  channel_id: string;
-  balance: number;
-  latest_date: string | null;
-  latest_amount: number | null;
-  latest_kind: "income" | "expense" | "transfer_in" | "transfer_out" | null;
 };
 
 const activityLabels: Record<NonNullable<WalletBalanceRow["latest_kind"]>, string> = {
@@ -69,77 +60,13 @@ function ChannelsContent({ householdId }: { householdId: string }) {
       setLoadError("");
 
       try {
-        async function tryBalanceRpc() {
-          const { data, error } = await supabase
-            .rpc("wallet_balances", { p_household_id: householdId });
-
-          if (error) {
-            return null;
-          }
-
-          return (data || []) as WalletBalanceRow[];
-        }
-
-        async function loadBalanceTransactions() {
-          const rows: Pick<Transaction, "channel_id" | "type" | "amount" | "spent_at">[] = [];
-
-          for (let from = 0; ; from += BALANCE_PAGE_SIZE) {
-            const { data, error } = await supabase
-              .from("transactions")
-              .select("channel_id, type, amount, spent_at")
-              .eq("household_id", householdId)
-              .range(from, from + BALANCE_PAGE_SIZE - 1);
-
-            if (error) {
-              throw error;
-            }
-
-            const page = (data || []) as Pick<
-              Transaction,
-              "channel_id" | "type" | "amount" | "spent_at"
-            >[];
-            rows.push(...page);
-
-            if (page.length < BALANCE_PAGE_SIZE) {
-              return rows;
-            }
-          }
-        }
-
-        async function loadTransfers() {
-          const rows: Transfer[] = [];
-
-          for (let from = 0; ; from += BALANCE_PAGE_SIZE) {
-            const { data, error } = await supabase
-              .from("transfers")
-              .select(
-                "*, from_channel:channels!transfers_from_channel_id_fkey(id, name), to_channel:channels!transfers_to_channel_id_fkey(id, name)"
-              )
-              .eq("household_id", householdId)
-              .order("transferred_at", { ascending: false })
-              .order("created_at", { ascending: false })
-              .range(from, from + BALANCE_PAGE_SIZE - 1);
-
-            if (error) {
-              throw error;
-            }
-
-            const page = (data || []) as Transfer[];
-            rows.push(...page);
-
-            if (page.length < BALANCE_PAGE_SIZE) {
-              return rows;
-            }
-          }
-        }
-
         const [channelResult, rpcRows, recentTransfersResult] = await Promise.all([
           supabase
             .from("channels")
             .select("*")
             .eq("household_id", householdId)
             .order("name"),
-          tryBalanceRpc(),
+          tryWalletBalances(supabase, householdId),
           supabase
             .from("transfers")
             .select(
@@ -181,8 +108,8 @@ function ChannelsContent({ householdId }: { householdId: string }) {
         } else {
           // Fallback when the wallet_balances RPC has not been installed yet.
           const [balanceTransactions, allTransfers] = await Promise.all([
-            loadBalanceTransactions(),
-            loadTransfers(),
+            loadBalanceTransactions(supabase, householdId),
+            loadWalletTransfers(supabase, householdId),
           ]);
 
           if (!isMounted) {

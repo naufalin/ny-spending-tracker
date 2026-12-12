@@ -240,7 +240,7 @@ export function TransferForm({
                 {formatIdr(channelBalances[selectedFromChannelId] || 0)}
               </p>
             </div>
-            {sourceOutflow > (channelBalances[selectedFromChannelId] || 0) ? (
+            {transferAmount > 0 && sourceOutflow > (channelBalances[selectedFromChannelId] || 0) ? (
               <p className="mt-3 rounded-2xl bg-warning-soft px-3 py-2 text-xs font-bold leading-5 text-warning">
                 This move is higher than the current recorded balance. You can still save it for cash or offline adjustments.
               </p>
